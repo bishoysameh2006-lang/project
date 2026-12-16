@@ -1,93 +1,105 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import StreamingResponse, JSONResponse
-from fastapi.middleware.cors import CORSMiddleware
-from contextlib import asynccontextmanager
-import pandas as pd
 import io
 import json
 from pathlib import Path
+from typing import Optional
 
-from src.schemas import CustomerInput, PredictionOut
-from src.inference import predict_one, predict_batch, load_model
-from src.config import METADATA_PATH
+import joblib
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
-app = FastAPI(
-    title="Telco Churn API",
-    description="RF pipeline (GridSearch) — single & batch CSV prediction",
-    version="1.0.0",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+BASE = Path(__file__).resolve().parent
+model = joblib.load(BASE / "rf_churn_pipeline.joblib")
 
 
-@app.get("/health")
-def health():
-    try:
-        load_model()
-        status = "ok"
-    except Exception as e:
-        status = f"error: {e}"
-    return {"status": status}
+class CustomerInput(BaseModel):
+    gender: str = Field(..., description="Male/Female")
+    SeniorCitizen: int = Field(..., ge=0, le=1)
+    Partner: str
+    Dependents: str
+    tenure: int = Field(..., ge=0, le=100)
+    PhoneService: str
+    MultipleLines: str
+    InternetService: str
+    OnlineSecurity: str
+    OnlineBackup: str
+    DeviceProtection: str
+    TechSupport: str
+    StreamingTV: str
+    StreamingMovies: str
+    Contract: str
+    PaperlessBilling: str
+    PaymentMethod: str
+    MonthlyCharges: float = Field(..., ge=0)
+    TotalCharges: Optional[float] = Field(None, ge=0)
 
 
-@app.get("/model-info")
-def model_info():
-    path = Path(str(METADATA_PATH))
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="metadata.json not found — train model first")
-    with open(str(path), encoding="utf-8") as f:
-        data = json.load(f)
-    return data
+FEATURES = list(CustomerInput.model_fields)
+
+app = FastAPI(title="Telco Churn API", version="1.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
-@app.post("/predict", response_model=PredictionOut)
-def predict(data: CustomerInput):
-    try:
-        return predict_one(data)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+def risk(p: float) -> str:
+    return "high" if p >= 0.7 else "medium" if p >= 0.4 else "low"
 
 
-@app.post("/predict/batch")
-async def predict_batch_endpoint(file: UploadFile = File(...)):
-    if not file.filename.endswith(".csv"):
-        raise HTTPException(status_code=400, detail="Upload a CSV file")
-    try:
-        content = await file.read()
-        df = pd.read_csv(io.BytesIO(content))
-        # Drop customerID if present
-        if "customerID" in df.columns:
-            df = df.drop(columns=["customerID"])
-        # Also drop Churn if present (we predict it)
-        if "Churn" in df.columns:
-            df = df.drop(columns=["Churn"])
-
-        result = predict_batch(df)
-
-        # Return as CSV download
-        stream = io.StringIO()
-        result.to_csv(stream, index=False)
-        stream.seek(0)
-        return StreamingResponse(
-            iter([stream.getvalue()]),
-            media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename=predictions_{file.filename}"},
-        )
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Batch prediction failed: {e}")
+def predict_frame(df: pd.DataFrame):
+    df = df[FEATURES].copy()
+    df["TotalCharges"] = pd.to_numeric(df["TotalCharges"], errors="coerce")
+    return model.predict(df), model.predict_proba(df)[:, 1]
 
 
 @app.get("/")
 def root():
+    return {"message": "Telco Churn API - see /docs"}
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/model-info")
+def model_info():
+    return json.loads((BASE / "metadata.json").read_text(encoding="utf-8"))
+
+
+@app.post("/predict")
+def predict(data: CustomerInput):
+    try:
+        preds, probas = predict_frame(pd.DataFrame([data.model_dump()]))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    p = float(probas[0])
     return {
-        "message": "Telco Churn API — see /docs",
-        "endpoints": ["/health", "/model-info", "/predict", "/predict/batch"],
+        "churn": str(preds[0]),
+        "churn_label": int(preds[0] == "Yes"),
+        "probability": round(p, 4),
+        "risk": risk(p),
     }
+
+
+@app.post("/predict/batch")
+async def predict_batch(file: UploadFile = File(...)):
+    if not file.filename.endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Upload a CSV file")
+    try:
+        df = pd.read_csv(io.BytesIO(await file.read()))
+        missing = set(FEATURES) - set(df.columns)
+        if missing:
+            raise ValueError(f"Missing columns: {sorted(missing)}")
+        preds, probas = predict_frame(df)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    df["Churn"] = preds
+    df["Probability"] = np.round(probas, 4)
+    df["Risk"] = [risk(p) for p in probas]
+    return StreamingResponse(
+        iter([df.to_csv(index=False)]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=predictions.csv"},
+    )
